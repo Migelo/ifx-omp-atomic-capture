@@ -32,7 +32,9 @@ atoms() {
     awk '
     $2 == "Name"       { n = $0; sub(/^[^"]*"/, "", n); sub(/".*$/, "", n); name[$3] = n }
     $2 == "EntryPoint" { n = $0; sub(/^[^"]*"/, "", n); sub(/".*$/, "", n); name[$4] = n }
-    $2 == "Function"    { fn = ($4 in name) ? name[$4] : ""; split("", seen); after = 0; if (fn ~ /scatter_/) order[++nf] = fn }
+    # ifx 2025.x emits two functions per kernel with the same name: list each name once
+    $2 == "Function"    { fn = ($4 in name) ? name[$4] : ""; split("", seen); after = 0
+                          if (fn ~ /scatter_/ && !(fn in listed)) { listed[fn] = 1; order[++nf] = fn } }
     $2 == "FunctionEnd" { fn = "" }
     fn ~ /scatter_/ {
         if ($2 == "Label") seen[$3] = 1
@@ -63,8 +65,8 @@ trap - ERR
 
 [ -n "$cxx" ] && [ -n "$f90" ] || { echo "ERROR: no scatter kernels found; the SPIR-V layout changed, fix this script"; exit 2; }
 cxx_all_iadd=$(echo "$cxx" | awk '$2 < 1 || $3 > 0 { bad = 1 } END { print bad ? "no" : "yes" }')
-f_new_cas=$(echo "$f90" | awk '$1 == "f_new" && $3 > 0 && $4 == "yes" { print "yes" }')
-f_old_iadd=$(echo "$f90" | awk '$1 == "f_old" && $2 > 0 && $3 == 0 { print "yes" }')
+f_new_cas=$(echo "$f90" | awk '$1 == "f_new" && $3 > 0 && $4 == "yes" { print "yes"; exit }')
+f_old_iadd=$(echo "$f90" | awk '$1 == "f_old" && $2 > 0 && $3 == 0 { print "yes"; exit }')
 if [ "$cxx_all_iadd" = yes ] && [ "$f_new_cas" = yes ] && [ "$f_old_iadd" = yes ]; then
     echo "FORTRAN-SPECIFIC: icpx emits AtomicIAdd for every C++ spelling; ifx emits a compare-exchange loop for Fortran update-then-capture"
     exit 0
