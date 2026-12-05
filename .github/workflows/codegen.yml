@@ -1,0 +1,21 @@
+name: codegen
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 1'   # weekly, to notice when a new ifx changes the verdict
+
+jobs:
+  spirv:
+    # Green = form 2 still lowers to a compare-exchange loop (bug reproduced).
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        oneapi: ['2025.0', '2025.1', '2025.2', '2025.3', '2026.0', '2026.1', '2026.2']
+    steps:
+      - uses: actions/checkout@v4
+      - name: ifx ${{ matrix.oneapi }}
+        shell: bash   # explicit shell => -o pipefail, so tee keeps the script's exit code
+        run: ONEAPI=${{ matrix.oneapi }} ./docker.sh | tee -a "$GITHUB_STEP_SUMMARY"

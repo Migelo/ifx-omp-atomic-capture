@@ -1,0 +1,128 @@
+# ifx: `atomic capture` written update-then-capture becomes a CAS retry loop on Intel GPUs
+
+When ifx compiles OpenMP offload code for Intel GPUs (`-fopenmp-targets=spir64`),
+the two legal ways of writing an atomic fetch-and-increment produce different
+device code:
+
+```fortran
+! FORM 1: capture old, then update          ! FORM 2: update, then capture new
+!$omp atomic capture                        !$omp atomic capture
+p = counter(b)                              counter(b) = counter(b) + 1
+counter(b) = counter(b) + 1                 p = counter(b)
+!$omp end atomic                            !$omp end atomic
+slot = p + 1                                slot = p
+```
+
+| | SPIR-V emitted by ifx |
+|---|---|
+| **Form 1** | one `OpAtomicIAdd`, i.e. a hardware atomic fetch-add |
+| **Form 2** | a call to `__kmpc_atomic_load`, then `OpIAdd` and `OpAtomicCompareExchange`, then a branch back to retry if the compare failed |
+
+Both forms mean the same thing. Form 2 is simply a fetch-add plus one, but ifx
+turns it into a compare-and-swap loop. When many work-items hit the same
+counter, only one CAS succeeds per round and the rest retry, so the threads end
+up taking turns.
+
+**Impact (dHybridR on Aurora, PVC).** In the counting-sort scatter of
+`ParticleSort_GPU`, with 16M particles in 250k cells, switching from Form 2 to
+Form 1 cut the index step from **528 ms to 7.76 ms**. The whole sort went from
+540 ms to 18 ms, about 30x
+([AstroplasmasUChicago/dHybridR@520354c](https://github.com/AstroplasmasUChicago/dHybridR/commit/520354cc2e619913f0b345ecf388a207040c9008)).
+
+**Workaround:** write Form 1 and add the increment yourself.
+
+## Affected versions
+
+Checked with [`check_codegen.sh`](check_codegen.sh). No GPU is needed, because
+the check only reads the SPIR-V that ifx embeds in the binary.
+
+| ifx | Form 1 | Form 2 |
+|---|---|---|
+| 2025.0.4 | `AtomicIAdd` | CAS retry loop |
+| 2025.1.1 | `AtomicIAdd` | CAS retry loop |
+| 2025.2.1 | `AtomicIAdd` | CAS retry loop |
+| 2025.3.2 | `AtomicIAdd` | CAS retry loop |
+| 2026.0.0 | `AtomicIAdd` | CAS retry loop |
+| 2026.1.1 | `AtomicIAdd` | CAS retry loop |
+| **2026.2.1** (newest, 2026-11-18) | `AtomicIAdd` | CAS retry loop |
+
+The [CI workflow](.github/workflows/codegen.yml) re-runs this matrix every week.
+A green job means the slow lowering is still there.
+
+## Files
+
+- [`repro.f90`](repro.f90): the reproducer, about 190 lines. It has two
+  kernels that differ only in the order of the two statements inside
+  `atomic capture`. It times both on two bin layouts (`sorted`: neighbouring
+  particles share a bin; `scattered`: they don't) and checks that each form
+  gives every particle a unique slot within its bin.
+- [`check_codegen.sh`](check_codegen.sh): builds `repro.f90`, extracts the
+  SPIR-V module from the binary, and reports the atomics in each kernel.
+  Exit codes: 0 = reproduced, 1 = not reproduced, 2 = build or parse error.
+- [`docker.sh`](docker.sh) + [`Dockerfile`](Dockerfile): run either of the
+  above in a container. The image installs ifx from Intel's apt repo, since
+  Docker Hub's `intel/*` images stop at 2025.3. Works on Apple Silicon with
+  OrbStack or Docker Desktop.
+
+## Reproduce
+
+Codegen, on any machine with Docker:
+
+```sh
+./docker.sh                       # newest ifx (2026.2)
+ONEAPI=2025.1 ./docker.sh         # any release in Intel's apt repo
+```
+
+Example output (ifx 2026.2.1):
+
+```
+ifx (IFX) 2026.2.1 20261118
+kernel          AtomicIAdd  AtomicCompareExchange  retry loop   __kmpc calls
+scatter_form1            1                      0          no   -
+scatter_form2            0                      1         yes   __kmpc_atomic_load
+REPRODUCED: form 1 is a native fetch-add, form 2 is a compare-exchange retry loop
+```
+
+Timings, on a node with an Intel GPU (for example PVC on Aurora):
+
+```sh
+make          # ifx -O2 -fiopenmp -fopenmp-targets=spir64
+./repro       # 16M particles, 250k bins, 10 reps; or: ./repro <npart> <nbins> <reps>
+```
+
+The program prints the best and mean kernel time for each form and layout,
+plus the Form 2 / Form 1 ratio. Without a GPU it falls back to the host,
+prints a warning, and its timings mean nothing. This standalone program has
+not yet been timed on PVC; the numbers above come from dHybridR.
+
+## The SPIR-V (ifx 2026.2.1)
+
+`codegen/<version>/device.spt` has the full module. Here are the relevant
+blocks, with comments:
+
+Form 1, `scatter_form1`:
+
+```
+7 AtomicIAdd 3 283 281 10 282 31        ; old  = atomic_fetch_add(&counter[b], 1)
+5 IAdd 3 284 283 31                     ; slot = old + 1
+```
+
+Form 2, `scatter_form2`:
+
+```
+2 Label 315                                        ; retry:
+8 FunctionCall 191 364 358 123 363 324 10          ;   __kmpc_atomic_load(&counter[b]) -> expected
+8 Load 3 367 320 196610 4 365 366                  ;   (via atomic.captured.value.priv)
+5 IAdd 3 356 367 31                                ;   desired = expected + 1
+9 AtomicCompareExchange 3 370 369 10 282 282 356 367  ; old = cmpxchg(&counter[b], expected, desired)
+5 IEqual 211 371 370 367                           ;   ok = (old == expected)
+  ...
+4 BranchConditional 376 316 315                    ;   if (!ok) goto retry
+```
+
+`__kmpc_atomic_load` is a generic routine from the device runtime. It checks
+the pointer's address space and switches on the operand size, and Form 2 calls
+it on every retry. With the `sorted` layout, a whole 16-wide sub-group
+increments the same counter. The hardware fetch-add serves all 16 lanes in one
+pass, while the CAS loop lets one lane succeed per round and sends the rest
+around again.
