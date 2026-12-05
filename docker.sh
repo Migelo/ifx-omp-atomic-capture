@@ -12,7 +12,7 @@ ONEAPI=${ONEAPI:-2026.2}
 if [ -z "${IMAGE:-}" ]; then
     IMAGE=ifx:$ONEAPI
     docker image inspect "$IMAGE" >/dev/null 2>&1 ||
-        docker build --platform linux/amd64 --build-arg ONEAPI="$ONEAPI" -t "$IMAGE" .
+        docker build -q --platform linux/amd64 --build-arg ONEAPI="$ONEAPI" -t "$IMAGE" . >&2
 fi
 [ $# -gt 0 ] || set -- ./check_codegen.sh
 exec docker run --rm --platform linux/amd64 -e OUT="codegen/${IMAGE##*:}" -v "$PWD":/w -w /w "$IMAGE" "$@"
