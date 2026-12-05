@@ -29,6 +29,11 @@ Form 1 cut the index step from **528 ms to 7.76 ms**. The whole sort went from
 540 ms to 18 ms, about 30x
 ([AstroplasmasUChicago/dHybridR@520354c](https://github.com/AstroplasmasUChicago/dHybridR/commit/520354cc2e619913f0b345ecf388a207040c9008)).
 
+**Impact (this reproducer on Aurora, PVC).** Same sizes, one tile: Form 1
+takes **8.2 ms**, Form 2 **556 ms** (68x). Even when neighbouring work-items
+hit different counters, Form 2 is still 2.9x slower. See
+[results on PVC](#results-on-pvc-aurora).
+
 **Workaround:** write Form 1 and add the increment yourself.
 
 ## Affected versions
@@ -123,8 +128,34 @@ make          # ifx -O2 -fiopenmp -fopenmp-targets=spir64
 
 The program prints the best and mean kernel time for each form and layout,
 plus the Form 2 / Form 1 ratio. Without a GPU it falls back to the host,
-prints a warning, and its timings mean nothing. This standalone program has
-not yet been timed on PVC; the numbers above come from dHybridR.
+prints a warning, and its timings mean nothing.
+
+### Results on PVC (Aurora)
+
+Intel Data Center GPU Max 1550, Level Zero driver 1.6.33578+77, ifx 2026.1.0
+(20260617), built with `make`, one tile (`ZE_AFFINITY_MASK=0.0`, which is
+what one dHybridR rank sees), defaults (16M particles, 250k bins, 10 reps):
+
+```
+npart = 16777216   nbins = 250000   reps = 10
+omp_get_num_devices() = 1   target region ran on device: T
+
+layout     form                       best [ms]   mean [ms]   check
+sorted     1 capture-old-then-update     8.176       8.198   OK
+sorted     2 update-then-capture-new   555.878     556.617   OK
+sorted     form 2 / form 1 = 68.0x
+scattered  1 capture-old-then-update     0.537       0.538   OK
+scattered  2 update-then-capture-new     1.533       1.594   OK
+scattered  form 2 / form 1 = 2.9x
+```
+
+- The sorted ratio, 68x, matches dHybridR (7.76 ms vs 528 ms).
+- The ahead-of-time build (`spir64_gen`, `-device pvc`, see the Makefile)
+  gives the same times: sorted 8.173 ms vs 555.803 ms (68.0x), scattered
+  0.538 ms vs 1.518 ms (2.8x). Neither the driver's JIT compiler nor the
+  ahead-of-time compiler turns the loop back into a fetch-add.
+- On Aurora, `check_codegen.sh` reports REPRODUCED with ifx 2026.1.0 and
+  2025.3.2, and `compare.sh` reports FORTRAN-SPECIFIC with both.
 
 ## The SPIR-V (ifx 2026.2.1)
 
