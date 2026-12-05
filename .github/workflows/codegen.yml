@@ -8,7 +8,8 @@ on:
 
 jobs:
   spirv:
-    # Green = form 2 still lowers to a compare-exchange loop (bug reproduced).
+    # Green = form 2 still lowers to a compare-exchange loop (bug reproduced)
+    # and icpx still compiles the C++ equivalents to a plain atomic add.
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -16,6 +17,16 @@ jobs:
         oneapi: ['2025.0', '2025.1', '2025.2', '2025.3', '2026.0', '2026.1', '2026.2']
     steps:
       - uses: actions/checkout@v4
-      - name: ifx ${{ matrix.oneapi }}
+      - name: ifx ${{ matrix.oneapi }}, form 1 vs form 2
         shell: bash   # explicit shell => -o pipefail, so tee keeps the script's exit code
-        run: ONEAPI=${{ matrix.oneapi }} ./docker.sh | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          ONEAPI=${{ matrix.oneapi }} ./docker.sh ./check_codegen.sh | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: icpx vs ifx ${{ matrix.oneapi }}, is it Fortran-specific?
+        if: always()
+        shell: bash
+        run: |
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          ONEAPI=${{ matrix.oneapi }} ./docker.sh ./compare.sh | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

@@ -46,8 +46,34 @@ the check only reads the SPIR-V that ifx embeds in the binary.
 | 2026.1.1 | `AtomicIAdd` | CAS retry loop |
 | **2026.2.1** (newest, 2026-11-18) | `AtomicIAdd` | CAS retry loop |
 
-The [CI workflow](.github/workflows/codegen.yml) re-runs this matrix every week.
-A green job means the slow lowering is still there.
+The [CI workflow](.github/workflows/codegen.yml) re-runs this matrix every week,
+together with the icpx comparison below. A green job means the slow lowering
+is still there.
+
+## Only ifx does this: icpx gets it right
+
+[`compare.sh`](compare.sh) builds the same kernel in C++ with icpx
+([`atomic_capture.cpp`](atomic_capture.cpp)) and in more Fortran spellings
+with ifx ([`variants.f90`](variants.f90)), then shows which atomic each
+kernel gets. Results with 2026.2.1:
+
+| compiler | atomic in the source | SPIR-V |
+|---|---|---|
+| icpx | `capture: p = x++;` | `AtomicIAdd` |
+| icpx | `capture: p = ++x;` | `AtomicIAdd` |
+| icpx | `capture: { p = x; x = x + 1; }` | `AtomicIAdd` |
+| icpx | `capture: { x = x + 1; p = x; }` | `AtomicIAdd` |
+| icpx | `capture: { x += 1; p = x; }` | `AtomicIAdd` |
+| icpx | `update: x++;` | `AtomicIAdd` |
+| ifx | `capture: p = x; x = x + 1` (form 1) | `AtomicIAdd` |
+| ifx | `capture: x = x + 1; p = x` (form 2) | **CAS retry loop** |
+| ifx | `capture: x = 1 + x; p = x` | **CAS retry loop** |
+| ifx | `update: x = x + 1` | `AtomicIAdd` |
+
+icpx compiles even the C++ block that matches Fortran form 2 to a native
+atomic add. So the problem is in how ifx handles update-then-capture, not in
+Intel's shared OpenMP offload code. A plain `atomic update`, with nothing
+captured, is fast in both compilers.
 
 ## Files
 
@@ -59,8 +85,12 @@ A green job means the slow lowering is still there.
 - [`check_codegen.sh`](check_codegen.sh): builds `repro.f90`, extracts the
   SPIR-V module from the binary, and reports the atomics in each kernel.
   Exit codes: 0 = reproduced, 1 = not reproduced, 2 = build or parse error.
-- [`docker.sh`](docker.sh) + [`Dockerfile`](Dockerfile): run either of the
-  above in a container. The image installs ifx from Intel's apt repo, since
+- [`compare.sh`](compare.sh), [`atomic_capture.cpp`](atomic_capture.cpp),
+  [`variants.f90`](variants.f90): the C++ vs Fortran comparison above. Exit
+  code 0 = only ifx produces the loop, 1 = some other pattern, 2 = build or
+  parse error.
+- [`docker.sh`](docker.sh) + [`Dockerfile`](Dockerfile): run any of the
+  above in a container (ifx and icpx). The image installs ifx from Intel's apt repo, since
   Docker Hub's `intel/*` images stop at 2025.3. Works on Apple Silicon with
   OrbStack or Docker Desktop.
 
@@ -69,8 +99,9 @@ A green job means the slow lowering is still there.
 Codegen, on any machine with Docker:
 
 ```sh
-./docker.sh                       # newest ifx (2026.2)
+./docker.sh                       # check_codegen.sh with the newest ifx (2026.2)
 ONEAPI=2025.1 ./docker.sh         # any release in Intel's apt repo
+./docker.sh ./compare.sh          # C++ (icpx) vs Fortran (ifx)
 ```
 
 Example output (ifx 2026.2.1):
